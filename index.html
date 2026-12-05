@@ -4,6 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
   <title>AI Smart Glasses Turbo</title>
+  <!-- 補齊完整的 TensorFlow.js 與 COCO-SSD CDN 連結 -->
   <script src="https://jsdelivr.net"></script>
   <script src="https://jsdelivr.net"></script>
   <style>
@@ -243,12 +244,18 @@
     let lastSpokenText = "";
     let lastUrgencyLevel = 0;
     let isAiSpeaking = false;
+    let model = null;
 
+    const video = document.getElementById("video");
+    const canvas = document.getElementById("canvas");
+    const ctx = canvas.getContext("2d");
     const langSelect = document.getElementById("langSelect");
     const uiTitle = document.getElementById("uiTitle");
     const startBtn = document.getElementById("startBtn");
     const statusEl = document.getElementById("status");
     const perfEl = document.getElementById("perf");
+    const bottomBar = document.getElementById("bottom-bar");
+    const apiKeyInput = document.getElementById("apiKeyInput");
     const describeBtn = document.getElementById("describeBtn");
 
     langSelect.addEventListener("change", (e) => {
@@ -270,14 +277,14 @@
 
         if (!isEscalated) {
           if (now - lastSpeakTime < cooldown) return;
-          if (text === lastSpokenText && now - lastSpeakTime < 3800) return;
+          if (text === lastSpokenText && now - lastSpeakTime < 4500) return;
         }
       }
 
       window.speechSynthesis.cancel();
       const utter = new SpeechSynthesisUtterance(text);
       utter.lang = currentLang;
-      utter.rate = urgencyLevel === 2 ? 1.35 : 1.18;
+      utter.rate = urgencyLevel === 2 ? 1.25 : 1.1;
 
       if (force) {
         isAiSpeaking = true;
@@ -291,215 +298,170 @@
       lastUrgencyLevel = urgencyLevel;
     }
 
-    async function requestWakeLock() {
-      try {
-        if ("wakeLock" in navigator) await navigator.wakeLock.request("screen");
-      } catch (e) {}
-    }
-
-    function detectTrafficLightColor(video, bbox) {
+    function detectTrafficLightColor(videoEl, bbox) {
       try {
         const [x, y, w, h] = bbox;
-        if (w < 10 || h < 20) return null;
+        if (w < 8 || h < 8) return null;
         const offCanvas = document.createElement("canvas");
         offCanvas.width = w;
         offCanvas.height = h;
         const offCtx = offCanvas.getContext("2d");
-        offCtx.drawImage(video, x, y, w, h, 0, 0, w, h);
-        const imgData = offCtx.getImageData(0, 0, w, h).data;
+        offCtx.drawImage(videoEl, x, y, w, h, 0, 0, w, h);
+        const data = offCtx.getImageData(0, 0, w, h).data;
 
         let redScore = 0, greenScore = 0;
-        const halfH = Math.floor(h / 2);
-        for (let py = 0; py < h; py += 2) {
-          for (let px = 0; px < w; px += 2) {
-            const idx = (py * Math.floor(w) + px) * 4;
-            const r = imgData[idx], g = imgData[idx + 1], b = imgData[idx + 2];
-            if (py < halfH && r > 180 && r > g * 1.5 && r > b * 1.5) redScore++;
-            if (py >= halfH && g > 170 && g > r * 1.3) greenScore++;
-          }
+        for (let i = 0; i < data.length; i += 4) {
+          const r = data[i], g = data[i + 1], b = data[i + 2];
+          if (r > 180 && g < 100 && b < 100) redScore++;
+          if (g > 180 && r < 120 && b < 150) greenScore++;
         }
-if (redScore > greenScore && redScore > 6) return "red";
-if (greenScore > redScore && greenScore > 6) return "green";
+if (redScore > greenScore && redScore > 10) return "red";
+if (greenScore > redScore && greenScore > 10) return "green";
 } catch (e) {}
 return null;
 }
-function mapBBoxToScreen(bbox, video, canvas) {
-const [bx, by, bw, bh] = bbox;
-const vw = video.videoWidth;
-const vh = video.videoHeight;
-const cw = canvas.width;
-const ch = canvas.height;
-const scale = Math.max(cw / vw, ch / vh);
-const offsetX = (cw - vw * scale) / 2;
-const offsetY = (ch - vh * scale) / 2;
-return [bx * scale + offsetX, by * scale + offsetY, bw * scale, bh * scale];
+async function setupCamera() {
+const stream = await navigator.mediaDevices.getUserMedia({
+video: { facingMode: { ideal: "environment" }, width: { ideal: 640 }, height: { ideal: 480 } },
+audio: false
+});
+video.srcObject = stream;
+return new Promise((resolve) => {
+video.onloadedmetadata = () => {
+video.play();
+canvas.width = video.videoWidth;
+canvas.height = video.videoHeight;
+resolve();
+};
+});
 }
-async function init() {
-const video = document.getElementById("video");
-const canvas = document.getElementById("canvas");
-const ctx = canvas.getContext("2d");
-const bottomBar = document.getElementById("bottom-bar");
+async function detectLoop() {
+const t0 = performance.now();
+const predictions = await model.detect(video, 5, 0.52);
+const dt = Math.round(performance.now() - t0);
+ctx.clearRect(0, 0, canvas.width, canvas.height);
+const t = I18N[currentLang];
+const screenArea = canvas.width * canvas.height;
+let topAlert = null;
+let highestUrgency = 0;
+predictions.forEach(pred => {
+const [x, y, w, h] = pred.bbox;
+const areaRatio = (w * h) / screenArea;
+const centerX = x + w / 2;
+const relX = centerX / canvas.width;
+let posText = t.center;
+if (relX < 0.35) posText = t.left;
+else if (relX > 0.65) posText = t.right;
+let urgency = 0;
+let distTag = t.distFar;
+let boxColor = "#00e676";
+if (areaRatio > 0.22) {
+urgency = 2;
+distTag = t.distDanger;
+boxColor = "#ff1744";
+} else if (areaRatio > 0.08) {
+urgency = 1;
+distTag = t.distNear;
+boxColor = "#ffea00";
+}
+const labelName = t.labels[pred.class] || pred.class;
+let extraMsg = "";
+if (pred.class === "traffic light") {
+const light = detectTrafficLightColor(video, pred.bbox);
+if (light === "red") {
+extraMsg = ，${t.redLight};
+urgency = Math.max(urgency, 2);
+boxColor = "#ff1744";
+} else if (light === "green") {
+extraMsg = ，${t.greenLight};
+urgency = Math.max(urgency, 1);
+}
+}
+ctx.strokeStyle = boxColor;
+ctx.lineWidth = 3;
+ctx.strokeRect(x, y, w, h);
+ctx.fillStyle = boxColor;
+const tagText = ${labelName} [${distTag}];
+ctx.font = "bold 16px sans-serif";
+const textWidth = ctx.measureText(tagText).width;
+ctx.fillRect(x, Math.max(0, y - 24), textWidth + 10, 24);
+ctx.fillStyle = "#000";
+ctx.fillText(tagText, x + 5, Math.max(17, y - 6));
+if (urgency > highestUrgency) {
+highestUrgency = urgency;
+const prefix = urgency === 2 ? t.dangerPrefix : t.nearPrefix;
+topAlert = ${prefix}${posText}${t.has}${labelName}${extraMsg};
+}
+});
+if (topAlert) {
+statusEl.innerText = topAlert;
+speak(topAlert, highestUrgency);
+}
+perfEl.innerText = 推論耗時：${dt} ms | 偵測物件：${predictions.length} 個;
+requestAnimationFrame(detectLoop);
+}
 startBtn.addEventListener("click", async () => {
 const t = I18N[currentLang];
 startBtn.disabled = true;
 startBtn.innerText = t.loadingModel;
+statusEl.innerText = t.loadingModel;
 speak(t.sysStart, 1, true);
-await requestWakeLock();
 try {
-if (typeof cocoSsd === "undefined") {
-throw new Error("AI 模型庫尚未下載完成，請檢查網路連線並重新整理");
-}
-await tf.setBackend("webgl");
-const model = await cocoSsd.load({ base: "lite_mobilenet_v2" });
-// 兼容手機後鏡頭與筆電前鏡頭
-let stream;
-try {
-stream = await navigator.mediaDevices.getUserMedia({
-video: { facingMode: { ideal: "environment" }, width: { ideal: 640 }, height: { ideal: 480 } },
-audio: false
-});
-} catch (camErr) {
-stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
-}
-video.srcObject = stream;
-await video.play();
-function resizeCanvas() {
-canvas.width = window.innerWidth;
-canvas.height = window.innerHeight;
-}
-resizeCanvas();
-window.addEventListener("resize", resizeCanvas);
+await setupCamera();
+await tf.ready();
+model = await cocoSsd.load({ base: "lite_mobilenet_v2" });
 startBtn.style.display = "none";
 bottomBar.style.display = "flex";
-statusEl.innerText = I18N[currentLang].ready;
-speak(I18N[currentLang].sysActive, 1, true);
-let lastDetectTime = 0;
-const DETECT_INTERVAL = 80;
-async function detectLoop(timestamp) {
-if (timestamp - lastDetectTime >= DETECT_INTERVAL) {
-const t0 = performance.now();
-lastDetectTime = timestamp;
-const predictions = await model.detect(video, 8, 0.5);
-const inferTime = Math.round(performance.now() - t0);
-perfEl.innerText = ⚡ 推論速度：inferTimems|偵測目標：{predictions.length} 個;
-ctx.clearRect(0, 0, canvas.width, canvas.height);
-const dict = I18N[currentLang];
-let topAlert = null;
-let maxScoreWeight = 0;
-predictions.forEach((pred) => {
-const labelName = dict.labels[pred.class];
-const [x, y, w, h] = mapBBoxToScreen(pred.bbox, video, canvas);
-const areaRatio = (w * h) / (canvas.width * canvas.height);
-const heightRatio = h / canvas.height;
-const proximity = Math.min(100, Math.round(Math.max(areaRatio * 1.8, heightRatio * 0.85) * 100));
-let boxColor = "#00e676";
-let distTag = dict.distFar;
-if (proximity >= 55) {
-boxColor = "#ff1744";
-distTag = dict.distDanger;
-} else if (proximity >= 28) {
-boxColor = "#ffea00";
-distTag = dict.distNear;
-}
-ctx.strokeStyle = labelName ? boxColor : "#888";
-ctx.lineWidth = proximity >= 55 ? 5 : 3;
-ctx.strokeRect(x, y, w, h);
-const displayLabel = labelName || pred.class;
-const tagText = displayLabel[{distTag} ${proximity}%];
-ctx.fillStyle = "rgba(0,0,0,0.75)";
-ctx.fillRect(x, y > 28 ? y - 26 : y, tagText.length * 13 + 20, 24);
-ctx.fillStyle = labelName ? boxColor : "#ccc";
-ctx.font = "bold 14px sans-serif";
-ctx.fillText(tagText, x + 5, y > 28 ? y - 8 : y + 18);
-if (!labelName) return;
-const centerX = x + w / 2;
-let direction = dict.center;
-if (centerX < canvas.width * 0.35) direction = dict.left;
-else if (centerX > canvas.width * 0.65) direction = dict.right;
-const isVehicle = ["car", "bus", "truck", "motorcycle", "bicycle"].includes(pred.class);
-const weight = proximity * (isVehicle ? 1.5 : 1.0);
-if (proximity >= 25 && weight > maxScoreWeight) {
-maxScoreWeight = weight;
-let alertMsg = direction{dict.has}${labelName};
-if (pred.class === "traffic light") {
-const lightColor = detectTrafficLightColor(video, pred.bbox);
-if (lightColor === "red") alertMsg = direction{dict.redLight};
-else if (lightColor === "green") alertMsg = direction{dict.greenLight};
-}
-topAlert = {
-msg: alertMsg,
-proximity: proximity,
-urgency: proximity >= 55 ? 2 : 1
-};
+statusEl.innerText = t.ready;
+speak(t.sysActive, 1, true);
+detectLoop();
+} catch (err) {
+startBtn.disabled = false;
+startBtn.innerText = t.startBtn;
+statusEl.innerText = ❌ 啟動失敗：${err.message}（請確認已允許相機權限並使用 HTTPS 網址）;
 }
 });
-if (topAlert) {
-const prefix = topAlert.urgency === 2 ? dict.dangerPrefix : dict.nearPrefix;
-const fullWarning = prefix{topAlert.msg};
-statusEl.style.color = topAlert.urgency === 2 ? "#ff5252" : "#ffea00";
-statusEl.innerText = 🔊 (${topAlert.proximity}%) ${fullWarning};
-speak(fullWarning, topAlert.urgency);
-if (topAlert.urgency === 2 && navigator.vibrate) {
-navigator.vibrate([180, 80, 180]);
-}
-} else {
-statusEl.style.color = "#a7ffeb";
-statusEl.innerText = dict.ready;
-}
-}
-requestAnimationFrame(detectLoop);
-}
-requestAnimationFrame(detectLoop);
 describeBtn.addEventListener("click", async () => {
-const dict = I18N[currentLang];
-const apiKey = document.getElementById("apiKeyInput").value.trim();
+const t = I18N[currentLang];
+const apiKey = apiKeyInput.value.trim();
 if (!apiKey) {
-statusEl.innerText = ⚠️ ${dict.noApiKey};
-speak(dict.noApiKey, 1, true);
+statusEl.innerText = t.noApiKey;
+speak(t.noApiKey, 1, true);
 return;
 }
-statusEl.innerText = dict.analyzing;
-speak(dict.analyzing, 1, true);
-const snapCanvas = document.createElement("canvas");
-snapCanvas.width = 640;
-snapCanvas.height = Math.round(640 * (video.videoHeight / video.videoWidth));
-snapCanvas.getContext("2d").drawImage(video, 0, 0, snapCanvas.width, snapCanvas.height);
-const dataUrl = snapCanvas.toDataURL("image/jpeg", 0.7);
-const base64Image = dataUrl.substring(dataUrl.indexOf(",") + 1);
-const promptMap = {
-"zh-TW": "你是視障者導航助手。請用繁體中文簡短（45字內）描述畫面正前方的路況、樓梯、門牌或文字招牌，直接給出行動建議。",
-"zh-CN": "你是视障者导航助手。请用简体中文简短（45字内）描述画面正前方的路况、楼梯、门牌或文字招牌，直接给出行动建议。",
-"en-US": "You are a navigation assistant for the blind. Briefly (under 30 words) describe obstacles, stairs, or text ahead and give guidance."
-};
+describeBtn.disabled = true;
+statusEl.innerText = t.analyzing;
+speak(t.analyzing, 1, true);
 try {
-const apiUrl = "googleapis.com" + encodeURIComponent(apiKey);
-const res = await fetch(apiUrl, {
+const snapCanvas = document.createElement("canvas");
+snapCanvas.width = video.videoWidth;
+snapCanvas.height = video.videoHeight;
+snapCanvas.getContext("2d").drawImage(video, 0, 0);
+const base64Data = snapCanvas.toDataURL("image/jpeg", 0.7).split(",")[1];
+const promptMap = {
+"zh-TW": "請用繁體中文簡短描述這張畫面中的前方路況、障礙物與任何重要文字標示，適合語音朗讀給視障者聽（50字以內）。",
+"zh-CN": "请用简体中文简短描述这张画面中的前方路况、障碍物与任何重要文字标识，适合语音朗读给视障者听（50字以内）。",
+"en-US": "Briefly describe the path ahead, obstacles, and any visible text in under 30 words for visually impaired navigation."
+};
+const res = await fetch(https://googleapis.com{apiKey}, {
 method: "POST",
 headers: { "Content-Type": "application/json" },
 body: JSON.stringify({
 contents: [{
 parts: [
 { text: promptMap[currentLang] },
-{ inline_data: { mime_type: "image/jpeg", data: base64Image } }
+{ inline_data: { mime_type: "image/jpeg", data: base64Data } }
 ]
 }]
 })
 });
 const data = await res.json();
-const reply = (data && data.candidates && data.candidates[0] && data.candidates[0].content && data.candidates[0].content.parts && data.candidates[0].content.parts[0].text) || "無法辨識畫面";
-statusEl.innerText = 🧠 AI：${reply};
-speak(reply, 1, true);
+const reply = data?.candidates?.[0]?.content?.parts?.[0]?.text || "無法取得分析結果";
+statusEl.innerText = 🤖 ${reply};
+speak(reply, 2, true);
 } catch (err) {
-statusEl.innerText = "❌ API 連線失敗：" + err.message;
+statusEl.innerText = ❌ AI 分析失敗：${err.message};
+} finally {
+describeBtn.disabled = false;
 }
 });
-} catch (err) {
-statusEl.innerText = "❌ 啟動失敗：" + err.message;
-startBtn.disabled = false;
-startBtn.innerText = I18N[currentLang].startBtn;
-}
-});
-}
-init();
-
-
